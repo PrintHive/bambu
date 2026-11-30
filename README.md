@@ -220,6 +220,11 @@ lifecycle over.
   send only `PushAll` and `GetVersion`.
 - `awaitSilence(duration)` completes once nothing has arrived for `duration`
   while the link was up. Time before the subscription is granted does not count.
+  It fails with `SessionClosed` once the epoch ends, however close that end is
+  to the call.
+- `EpochEnded` is final. A SUBACK, handshake timer or report that the session
+  handles after the end changes nothing, so `close` and the scope's finalizer
+  always return.
 - `EpochEnded` is final. A SUBACK, handshake timer or report that the session
   handles after the end changes nothing, so `close` and the scope's finalizer
   always return.

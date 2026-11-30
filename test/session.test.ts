@@ -1,6 +1,6 @@
 // PrinterSession against the in-process emulator, over real loopback TLS, with time on TestClock.
 import assert from "node:assert/strict"
-import { Deferred, Effect, Fiber, Layer, Option, Predicate, Redacted, Ref, Schema, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Option, Predicate, Redacted, Ref, Scheduler, Schema, Stream } from "effect"
 import { fromLink, open } from "../src/client/index.ts"
 import type { Link, PrinterSession, PublishHooks, StateChange } from "../src/client/index.ts"
 import { Fault, make } from "../src/emulator/index.ts"
@@ -630,4 +630,26 @@ test("review 1: a subscription granted after the epoch ended does not reopen it"
   assert.equal(yield* currentStatus(session), "EpochEnded")
   assert.ok(Predicate.isTagged(yield* Effect.flip(within(session.awaitSilence("1 second"))), "SessionClosed"))
   yield* within(session.close)
+})))
+
+test("review 2: awaitSilence fails with SessionClosed when the epoch ends while it subscribes", () => scenario(Effect.gen(function* () {
+  // A small operation budget makes awaitSilence's fiber yield every few steps, so across these budgets the actor's
+  // end() lands between every pair of steps, including between a read of the epoch and the subscription to it.
+  // (A budget of 1 or 2 stalls effect's own streams, with or without this session.)
+  for (let budget = 3; budget <= 40; budget++) {
+    yield* Effect.scoped(Effect.gen(function* () {
+      const { link } = yield* heldLink
+      const session = yield* fromLink(link, { serial, access: "observe" })
+
+      yield* settle
+
+      const silence = yield* Effect.forkScoped(Effect.provideService(session.awaitSilence("1 second"), Scheduler.MaxOpsBeforeYield, budget))
+
+      yield* session.close
+
+      const outcome = yield* Effect.exit(within(Fiber.join(silence), "500 millis"))
+
+      assert.ok(Exit.isFailure(outcome) && Predicate.isTagged(Cause.squash(outcome.cause), "SessionClosed"), `budget ${budget}: ${String(outcome)}`)
+    }))
+  }
 })))

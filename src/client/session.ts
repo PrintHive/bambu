@@ -371,30 +371,26 @@ export const fromLink = <X extends Access>(link: Link, options: SessionOptions<X
         })))
       })
 
-    const awaitSilence = (duration: Duration.Input): Effect.Effect<void, SessionClosed> => Effect.gen(function* () {
+    // One subscription: `changes` replays the current value to a new subscriber, so no update can fall between a
+    // read and the subscription. Each new value restarts the wait. The inner streams emit rather than fail: in
+    // effect 4.0.2 a failing inner stream can leave switchMap waiting forever.
+    const awaitSilence = (duration: Duration.Input): Effect.Effect<void, SessionClosed> => {
       const limit = Duration.toMillis(duration)
 
-      while (true) {
-        const current = yield* SubscriptionRef.get(hearing)
+      return SubscriptionRef.changes(hearing).pipe(
+        Stream.switchMap((current): Stream.Stream<"silent" | "ended"> => {
+          if (current.ended) return Stream.make("ended")
 
-        if (current.ended) return yield* new SessionClosed({ reason: "the epoch ended" })
+          const since = current.since
 
-        const nextChange = SubscriptionRef.changes(hearing).pipe(Stream.drop(1), Stream.runHead, Effect.asVoid)
+          if (since === undefined) return Stream.never
 
-        if (current.since === undefined) {
-          yield* nextChange
-          continue
-        }
-
-        const remaining = current.since + limit - (yield* Clock.currentTimeMillis)
-
-        if (remaining <= 0) return
-
-        const woke = yield* Effect.raceFirst(Effect.as(Effect.sleep(remaining), "slept" as const), Effect.as(nextChange, "heard" as const))
-
-        if (woke === "slept" && (yield* SubscriptionRef.get(hearing)).since === current.since) return
-      }
-    })
+          return Stream.fromEffect(Effect.flatMap(Clock.currentTimeMillis, (now) => Effect.as(Effect.sleep(Math.max(0, since + limit - now)), "silent" as const)))
+        }),
+        Stream.runHead,
+        Effect.flatMap((woke) => (Option.contains(woke, "ended") ? Effect.fail(new SessionClosed({ reason: "the epoch ended" })) : Effect.void))
+      )
+    }
 
     const session: PrinterSession<Access> = {
       access: options.access,
