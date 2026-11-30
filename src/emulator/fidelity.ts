@@ -48,6 +48,8 @@ const kindOf = (frame: Framed): string | undefined => {
   return command === "push_status" ? `${category}.push_status/${msg === 0 ? "full" : "partial"}` : `${category}.${command}`
 }
 
+const text = (value: Schema.Json | undefined): string | undefined => (Predicate.isString(value) ? value : undefined)
+
 const jaccard = (a: ReadonlySet<string>, b: ReadonlySet<string>): number => {
   const union = new Set([...a, ...b])
 
@@ -106,19 +108,64 @@ interface Exchange {
   readonly reply: Schema.JsonObject | undefined
 }
 
-/** Pairs each request with the reply that echoes its command and sequence id. */
+/** What a reply echoes to name its request: the task id for `project_file`, whose sequence id is pinned. */
+const keyOf = (command: string | undefined, body: Schema.JsonObject): string | undefined => {
+  const key = command === "project_file" ? body.task_id : body.sequence_id
+
+  return Predicate.isString(key) || Predicate.isNumber(key) ? String(key) : undefined
+}
+
+/**
+ * Pairs each request with a later reply of the same category and command, each reply used once. A reply that echoes
+ * the request's sequence id (task id for `project_file`) is its reply. Failing that, the first later reply that echoes
+ * no request of that command is, so a fixed reply sequence such as an X1C's `get_version` `"2021"` still pairs.
+ */
 const exchanges = (frames: ReadonlyArray<TapeFrame>): ReadonlyArray<Exchange> => {
   const replies = framed(frames, "rx")
 
-  return framed(frames, "tx").flatMap((request) => {
+  const requests = framed(frames, "tx").flatMap((request) => {
     const body = bodyOf(request)
 
-    if (body === undefined) return []
+    return body === undefined ? [] : [{ request, category: body[0], command: text(body[1].command), key: keyOf(text(body[1].command), body[1]) }]
+  })
 
-    const [category, { command }] = body
-    const reply = replies.find((frame) => frame.t >= request.t && isObject(frame.frame[category]) && frame.frame[category].command === command)
+  const used = new Set<Framed>()
 
-    return [{ request, reply: reply === undefined ? undefined : bodyOf(reply)?.[1] }]
+
+  return requests.map(({ request, category, command, key }) => {
+    const candidates = replies.filter((frame) => {
+      const body = frame.frame[category]
+
+      return !used.has(frame) && frame.t >= request.t && isObject(body) && body.command === command
+    })
+
+    const echoed = (frame: Framed, value: string | undefined) => {
+      const body = frame.frame[category]
+
+      return value !== undefined && isObject(body) && keyOf(command, body) === value
+    }
+
+    const reply = candidates.find((frame) => echoed(frame, key)) ??
+      candidates.find((frame) => !requests.some((other) => other.category === category && other.command === command && echoed(frame, other.key)))
+
+    if (reply !== undefined) used.add(reply)
+
+    return { request, reply: reply === undefined ? undefined : bodyOf(reply)?.[1] }
+  })
+}
+
+/** The `n`th exchange of a command in `actual` is the counterpart of the `n`th in `expected`. */
+const counterparts = (expected: ReadonlyArray<Exchange>, actual: ReadonlyArray<Exchange>): ReadonlyArray<readonly [Exchange, Exchange | undefined]> => {
+  const commandOf = (exchange: Exchange) => text(bodyOf(exchange.request)?.[1].command)
+  const seen = new Map<string | undefined, number>()
+
+  return expected.map((exchange) => {
+    const command = commandOf(exchange)
+    const index = seen.get(command) ?? 0
+
+    seen.set(command, index + 1)
+
+    return [exchange, actual.filter((other) => commandOf(other) === command)[index]] as const
   })
 }
 
@@ -134,15 +181,9 @@ const envelope = (exchange: Exchange): string => {
 }
 
 const ackEnvelopes = (tape: ReadonlyArray<TapeFrame>, emulated: ReadonlyArray<TapeFrame>): Dimension => {
-  const expected = exchanges(tape).filter((exchange) => exchange.reply !== undefined)
-  const actual = exchanges(emulated)
-
-  const results = expected.map((exchange) => {
-    const command = bodyOf(exchange.request)?.[1].command
-    const match = actual.find((other) => bodyOf(other.request)?.[1].command === command)
-
-    return [String(command), match !== undefined && envelope(match) === envelope(exchange)] as const
-  })
+  const results = counterparts(exchanges(tape), exchanges(emulated))
+    .filter(([exchange]) => exchange.reply !== undefined)
+    .map(([exchange, match]) => [String(bodyOf(exchange.request)?.[1].command), match !== undefined && envelope(match) === envelope(exchange)] as const)
 
   return {
     score: mean(results.map(([, ok]) => (ok ? 1 : 0))),
@@ -158,11 +199,9 @@ const rejected = (exchange: Exchange): boolean => {
 }
 
 const rejects = (tape: ReadonlyArray<TapeFrame>, emulated: ReadonlyArray<TapeFrame>): Dimension => {
-  const expected = exchanges(tape).filter(rejected)
-  const actual = exchanges(emulated)
-
-  const results = expected.map((exchange) =>
-    actual.some((other) => bodyOf(other.request)?.[1].command === bodyOf(exchange.request)?.[1].command && rejected(other)))
+  const results = counterparts(exchanges(tape), exchanges(emulated))
+    .filter(([exchange]) => rejected(exchange))
+    .map(([, match]) => match !== undefined && rejected(match))
 
   return { score: mean(results.map((ok) => (ok ? 1 : 0))), samples: results.length, detail: `${results.filter(Boolean).length} of ${results.length} rejected` }
 }

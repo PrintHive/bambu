@@ -10,6 +10,7 @@ import { describe, Fault, make, profiles, score } from "../src/emulator/index.ts
 import type { EmulatorOptions, VirtualPrinter } from "../src/emulator/index.ts"
 import { p1sModules, p1sReport } from "../src/emulator/seed-p1s.ts"
 import { parseTape } from "../src/tape/format.ts"
+import type { Tape, TapeFrame } from "../src/tape/format.ts"
 import { test } from "./support/harness.ts"
 import { advance, clientTls, scenario, settle, stillPending, tls, within } from "./support/scenario.ts"
 
@@ -335,3 +336,42 @@ test("review 7: a request named after an Object.prototype key gets no reply and 
   assert.equal(printBody(reply).result, "success")
   assert.equal((yield* emulator.requests).length, 6)
 })))
+
+const frame = (dir: "rx" | "tx", t: number, body: Schema.JsonObject): TapeFrame => ({ dir, t, topic: `device/${serial}/${dir === "tx" ? "request" : "report"}`, frame: { print: body } })
+
+const tapeOf = (frames: ReadonlyArray<TapeFrame>): Tape => ({ header: tape.header, frames })
+
+test("review 9: fidelity pairs each reply with its request by sequence id, and each exchange with its own counterpart in order", () => {
+  // Two pauses: the first acknowledged, the second rejected. An emulator that does the same scores 1.
+  const twoPauses = [
+    frame("tx", 1, { sequence_id: "1", command: "pause" }),
+    frame("rx", 1.1, { sequence_id: "1", command: "pause", result: "success", reason: "success" }),
+    frame("tx", 2, { sequence_id: "2", command: "pause" }),
+    frame("rx", 2.1, { sequence_id: "2", command: "pause", result: "failed", reason: "busy" })
+  ]
+
+  const same = score(tapeOf(twoPauses), twoPauses)
+
+  assert.equal(same.ackEnvelopes.score, 1, same.ackEnvelopes.detail)
+  assert.equal(same.rejects.score, 1, same.rejects.detail)
+
+  // The emulator drops the first reply: its first exchange has no reply, not the second request's.
+  const dropped = score(tapeOf(twoPauses), [twoPauses[0], twoPauses[2], twoPauses[3]].flatMap((entry) => (entry === undefined ? [] : [entry])))
+
+  assert.equal(dropped.ackEnvelopes.score, 0.5, dropped.ackEnvelopes.detail)
+
+  // Replies out of order still pair by sequence id.
+  const reordered = score(tapeOf(twoPauses), [twoPauses[0], twoPauses[2], twoPauses[3], twoPauses[1]].flatMap((entry) => (entry === undefined ? [] : [entry])))
+
+  assert.equal(reordered.ackEnvelopes.score, 1, reordered.ackEnvelopes.detail)
+
+  // project_file pairs by task id: its sequence id is pinned.
+  const starts = [
+    frame("tx", 1, { sequence_id: "50000", command: "project_file", task_id: "1" }),
+    frame("tx", 2, { sequence_id: "50000", command: "project_file", task_id: "2" }),
+    frame("rx", 2.1, { sequence_id: "50000", command: "project_file", task_id: "2", result: "failed", reason: "busy" }),
+    frame("rx", 2.2, { sequence_id: "50000", command: "project_file", task_id: "1", result: "success", reason: "success" })
+  ]
+
+  assert.equal(score(tapeOf(starts), starts).ackEnvelopes.score, 1)
+})
