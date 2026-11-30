@@ -247,7 +247,7 @@ export const fromLink = <X extends Access>(link: Link, options: SessionOptions<X
 
       const previous = yield* SubscriptionRef.get(state)
       const reduction = reduce(previous, report.value, now)
-      const step = Lifecycle.observe(lifecycle, reduction.state, now)
+      const step = Lifecycle.observe(lifecycle, reduction.state, report.value)
 
       lifecycle = step.lifecycle
       yield* SubscriptionRef.set(state, reduction.state)
