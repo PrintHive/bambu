@@ -294,3 +294,44 @@ test("an X1C answers get_version with sequence_id 2021 and pushes full reports o
   yield* advance("2 seconds")
   yield* firstReport(received, (report) => printBody(report).msg === 0)
 })))
+
+test("review 6: a request RejectNext rejects changes nothing and starts nothing", () => scenario(Effect.gen(function* () {
+  const emulator = yield* printer({ report: { gcode_state: "RUNNING", task_id: "7" } })
+  const mqtt = yield* client(emulator)
+  const received = yield* collect(mqtt)
+
+  yield* emulator.inject(Fault.RejectNext({ command: "pause", reason: "busy" }))
+  yield* request(mqtt, { print: { sequence_id: "1", command: "pause" } })
+
+  const rejected = yield* firstReport(received, (report) => printBody(report).sequence_id === "1")
+
+  assert.equal(printBody(rejected).result, "failed")
+  yield* settle
+  assert.equal((yield* emulator.world).gcode_state, "RUNNING")
+  assert.equal(received.map(json).some((report) => printBody(report).gcode_state === "PAUSE"), false)
+
+  yield* emulator.inject(Fault.RejectNext({ command: "stop", reason: "busy" }))
+  yield* emulator.inject(Fault.RejectNext({ command: "project_file", reason: "busy" }))
+  yield* request(mqtt, { print: { sequence_id: "2", command: "stop" } })
+  yield* request(mqtt, { print: { sequence_id: "50000", command: "project_file", task_id: "42", subtask_name: "part", param: "Metadata/plate_1.gcode" } })
+  yield* firstReport(received, (report) => printBody(report).command === "project_file")
+  yield* advance("5 seconds")
+  assert.deepEqual([(yield* emulator.world).gcode_state, (yield* emulator.world).task_id], ["RUNNING", "7"])
+})))
+
+test("review 7: a request named after an Object.prototype key gets no reply and does not stop the session", () => scenario(Effect.gen(function* () {
+  const emulator = yield* printer()
+  const mqtt = yield* client(emulator)
+  const received = yield* collect(mqtt)
+
+  for (const command of ["constructor", "toString", "__proto__", "hasOwnProperty", "valueOf"]) {
+    yield* request(mqtt, { print: { sequence_id: "1", command } })
+  }
+
+  yield* request(mqtt, { print: { sequence_id: "2", command: "pause" } })
+
+  const reply = yield* firstReport(received, (report) => printBody(report).command === "pause")
+
+  assert.equal(printBody(reply).result, "success")
+  assert.equal((yield* emulator.requests).length, 6)
+})))

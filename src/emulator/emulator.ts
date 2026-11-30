@@ -10,7 +10,7 @@ import * as Fact from "../protocol/provenance.ts"
 import type { TapeFrame } from "../tape/format.ts"
 import { isObject } from "../wire/report.ts"
 import { describe, profiles } from "./profile.ts"
-import type { Profile, Reply, WorldEffect } from "./profile.ts"
+import type { Behavior, Profile, Reply, WorldEffect } from "./profile.ts"
 
 /**
  * A scripted fault. `Silence`, `RefuseAuth`, `StallSuback`, `IgnoreStop` and `DropReplies` last until `clear`.
@@ -31,7 +31,7 @@ export type Fault = Data.TaggedEnum<{
   IgnoreStop: {}
   /** Act on requests but publish no reply. */
   DropReplies: {}
-  /** Reject the next request with this command. */
+  /** Reject the next request with this command. A rejected request changes nothing. */
   RejectNext: { readonly command: string; readonly reason: string }
 }>
 
@@ -147,6 +147,10 @@ const effects = {
   "set-bed": ({ body }) => (Predicate.isNumber(body.temp) ? { bed_target_temper: body.temp } : {})
 } satisfies { readonly [K in WorldEffect]: (input: EffectInput) => Schema.JsonObject }
 
+/** The profile's behavior for a wire command. Only the profile's own keys count, never `Object.prototype`'s. */
+const behaviorOf = (profile: Profile, command: string): Behavior | undefined =>
+  Object.hasOwn(profile.commands, command) ? profile.commands[command] : undefined
+
 const effectOf = (effect: WorldEffect, world: Schema.JsonObject, body: Schema.JsonObject, faults: Faults): Schema.JsonObject =>
   effects[effect]({ world, state: text(world.gcode_state), body, faults })
 
@@ -211,20 +215,25 @@ export const make = (options: EmulatorOptions): Effect.Effect<VirtualPrinter, Se
     yield* send({ print: { ...patch, command: "push_status", msg: 1, sequence_id: String(sequence) } }, [...facts, profile.pushing])
   })
 
-  const reply = (request: Request, faultsNow: Faults) => Effect.gen(function* () {
-    const behavior = profile.commands[request.command]
+  const consumeRejection = (command: string) =>
+    Ref.update(faults, (current) => ({ ...current, rejectNext: new Map([...current.rejectNext].filter(([other]) => other !== command)) }))
 
-    if (behavior === undefined || faultsNow.dropReplies) return
+  /** Replies to a request as the profile says. True when a `RejectNext` fault rejected it, so it must change nothing. */
+  const reply = (request: Request, faultsNow: Faults): Effect.Effect<boolean> => Effect.gen(function* () {
+    const behavior = behaviorOf(profile, request.command)
+
+    if (behavior === undefined || faultsNow.dropReplies) return false
 
     const sequenceId = text(request.body.sequence_id) ?? ""
     const rejection = faultsNow.rejectNext.get(request.command)
 
     if (rejection !== undefined) {
-      yield* Ref.update(faults, (current) => ({ ...current, rejectNext: new Map([...current.rejectNext].filter(([command]) => command !== request.command)) }))
-
-      return yield* send({ [request.category]: { sequence_id: sequenceId, command: request.command, result: "failed", reason: rejection } }, [
+      yield* consumeRejection(request.command)
+      yield* send({ [request.category]: { sequence_id: sequenceId, command: request.command, result: "failed", reason: rejection } }, [
         Fact.inferred("reject", "scripted fault RejectNext")
       ])
+
+      return true
     }
 
     const replies = {
@@ -246,6 +255,8 @@ export const make = (options: EmulatorOptions): Effect.Effect<VirtualPrinter, Se
     } satisfies { readonly [K in Reply]: Effect.Effect<void> }
 
     yield* replies[behavior.reply.value]
+
+    return false
   })
 
   const startPrint = (taskId: string) => Effect.gen(function* () {
@@ -275,12 +286,13 @@ export const make = (options: EmulatorOptions): Effect.Effect<VirtualPrinter, Se
     yield* SubscriptionRef.update(requests, (all) => [...all, request])
 
     const faultsNow = yield* Ref.get(faults)
-    const behavior = profile.commands[request.command]
+    const behavior = behaviorOf(profile, request.command)
     const patch = behavior === undefined ? {} : effectOf(behavior.effect.value, yield* Ref.get(world), request.body, faultsNow)
+    const rejected = yield* reply(request, faultsNow)
 
-    yield* reply(request, faultsNow)
+    if (behavior === undefined || rejected) return
 
-    if (behavior !== undefined) yield* reportChange(patch, [behavior.effect])
+    yield* reportChange(patch, [behavior.effect])
 
     if (patch.gcode_state === "PREPARE" && Predicate.isString(patch.task_id)) yield* Effect.forkScoped(startPrint(patch.task_id))
   })
