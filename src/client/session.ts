@@ -236,6 +236,9 @@ export const fromLink = <X extends Access>(link: Link, options: SessionOptions<X
     )
 
     const onReport = (payload: string) => Effect.gen(function* () {
+      // Nothing after the epoch's end is evidence of anything.
+      if (ended !== undefined) return
+
       const now = yield* Clock.currentTimeMillis
 
       yield* SubscriptionRef.update(hearing, (current) => (current.since === undefined ? current : { ...current, since: now }))
@@ -284,8 +287,12 @@ export const fromLink = <X extends Access>(link: Link, options: SessionOptions<X
       yield* link.close
     })
 
+    // Once the epoch has ended, no handler may write status or hearing: EpochEnded is final, and close, the scope's
+    // finalizer and awaitSilence all wait for it. A SUBACK or handshake timer that lands after the end changes nothing.
     const handle = (message: Message): Effect.Effect<void> => Message.$match(message, {
       Subscribed: () => Effect.gen(function* () {
+        if (ended !== undefined) return
+
         const now = yield* Clock.currentTimeMillis
 
         yield* SubscriptionRef.set(hearing, { since: now, ended: false })
@@ -294,6 +301,8 @@ export const fromLink = <X extends Access>(link: Link, options: SessionOptions<X
         yield* Effect.forkIn(Effect.delay(offer(Message.HandshakeDue()), handshakeDialect.settleAfterSubscribe.value), scope)
       }),
       HandshakeDue: () => Effect.gen(function* () {
+        if (ended !== undefined) return
+
         yield* internal(Command.GetVersion())
         yield* internal(Command.PushAll())
         ready = true

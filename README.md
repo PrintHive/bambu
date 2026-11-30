@@ -220,6 +220,9 @@ lifecycle over.
   send only `PushAll` and `GetVersion`.
 - `awaitSilence(duration)` completes once nothing has arrived for `duration`
   while the link was up. Time before the subscription is granted does not count.
+- `EpochEnded` is final. A SUBACK, handshake timer or report that the session
+  handles after the end changes nothing, so `close` and the scope's finalizer
+  always return.
 
 `replay(tape, options)` runs a session against a tape's printer side with no
 sockets. Each request must match the tape's next request byte for byte, and the

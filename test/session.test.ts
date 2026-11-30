@@ -1,8 +1,8 @@
 // PrinterSession against the in-process emulator, over real loopback TLS, with time on TestClock.
 import assert from "node:assert/strict"
-import { Deferred, Effect, Fiber, Layer, Predicate, Redacted, Ref, Schema, Stream } from "effect"
-import { open } from "../src/client/index.ts"
-import type { PrinterSession, PublishHooks, StateChange } from "../src/client/index.ts"
+import { Deferred, Effect, Fiber, Layer, Option, Predicate, Redacted, Ref, Schema, Stream } from "effect"
+import { fromLink, open } from "../src/client/index.ts"
+import type { Link, PrinterSession, PublishHooks, StateChange } from "../src/client/index.ts"
 import { Fault, make } from "../src/emulator/index.ts"
 import type { EmulatorOptions, VirtualPrinter } from "../src/emulator/index.ts"
 import { Lifecycle, Reading } from "../src/index.ts"
@@ -582,3 +582,52 @@ export const sessionTypeRules = (control: PrinterSession<"control">, observe: Pr
   return [control.send(Command.Pause()), observe.send(Command.PushAll())]
 }
 
+// Review fixes.
+
+/** A link whose subscription is granted when the test says so, and which never reports. */
+const heldLink = Effect.gen(function* () {
+  const subscribing = yield* Deferred.make<void>()
+  const grant = yield* Deferred.make<void>()
+
+  const link: Link = {
+    subscribe: Effect.andThen(Deferred.succeed(subscribing, undefined), Effect.as(Deferred.await(grant), Stream.never)),
+    publish: () => Effect.void,
+    close: Effect.void
+  }
+
+  return { link, subscribing, grant }
+})
+
+const currentStatus = (session: PrinterSession<Access>) => Effect.map(Stream.runHead(session.status), (status) => Option.getOrUndefined(status)?._tag)
+
+test("review 1: a handshake timer that fires after the epoch ended leaves it ended, and close still returns", () => scenario(Effect.gen(function* () {
+  const emulator = yield* printer()
+  const session = yield* connectTo(emulator, "control")
+
+  yield* within(emulator.awaitSubscribed)
+  yield* within(waitForStatus(session, "Handshaking"))
+  // The link drops inside the 2 s settle window after SUBACK.
+  yield* emulator.inject(Fault.Disconnect({ mode: "destroy" }))
+  yield* within(waitForStatus(session, "EpochEnded"))
+  yield* advance("2 seconds")
+  assert.equal(yield* currentStatus(session), "EpochEnded")
+  yield* within(session.close)
+  assert.ok(Predicate.isTagged(yield* Effect.flip(session.awaitSilence("1 second")), "SessionClosed"))
+  // No pushall cadence started for the ended epoch.
+  yield* advance("6 minutes", "30 seconds")
+  assert.equal(yield* count(emulator, "pushall"), 0)
+})))
+
+test("review 1: a subscription granted after the epoch ended does not reopen it", () => scenario(Effect.gen(function* () {
+  const { link, subscribing, grant } = yield* heldLink
+  const session = yield* fromLink(link, { serial, access: "observe" })
+
+  yield* Deferred.await(subscribing)
+  yield* within(session.close)
+  // SUBACK landed just before the close; the link fiber reports Subscribed after Ended.
+  yield* Deferred.succeed(grant, undefined)
+  yield* settle
+  assert.equal(yield* currentStatus(session), "EpochEnded")
+  assert.ok(Predicate.isTagged(yield* Effect.flip(within(session.awaitSilence("1 second"))), "SessionClosed"))
+  yield* within(session.close)
+})))
