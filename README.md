@@ -139,6 +139,18 @@ const encoded = encode(Command.Pause(), { dialect: dialects.P1S, sequenceId: seq
   `ams*4+slot`, or `ExternalSpool` 254 or 255, checked against the model.
 - `SetBedTemperature` sends `set_bed_temp` when bit 39 of `fun` is set, and
   `M140` otherwise.
+- `encode` refuses a value JSON cannot carry or the printer cannot use: a
+  plate that is not a whole number from 1, a bed temperature outside 0 to
+  120, and a nozzle temperature outside 0 to 350.
+
+Correlation is best-effort when other clients are present. The printer
+publishes every reply on `device/<serial>/report` to every LAN client, so
+Bambu Studio, Bambu Handy and other sessions all see each other's replies, and
+a late reply from an earlier connection arrives on the same topic. A reply
+carries no client identity: one that answers another client's request with the
+same command and sequence id, or a Start Print with the same task id, settles
+the command. Whoever allocates sequence ids should make a repeat unlikely. The
+proposal does not address other clients.
 
 Each model has a `Dialect`: its handshake delay, `pushall` cadence, reply
 rules, external spools, mapping format, and whether it accepts each command.

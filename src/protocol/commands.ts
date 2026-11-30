@@ -138,7 +138,7 @@ export const protocol = {
   ProjectFile: row<ProjectFilePayload, Ack, "control">({
     access: "control",
     correlation: "task-id",
-    encode: ({ taskId, file, plate, amsMapping, options, subtaskName }, context) => Result.map(checkMapping(amsMapping, context.dialect), () =>
+    encode: ({ taskId, file, plate, amsMapping, options, subtaskName }, context) => Result.map(Result.andThen(checkPlate(plate), () => checkMapping(amsMapping, context.dialect)), () =>
       body("print", "project_file", projectFileSequenceId, {
         param: `Metadata/plate_${plate}.gcode`,
         project_id: "0",
@@ -160,7 +160,10 @@ export const protocol = {
     reply: ack
   }),
   ChangeFilament: control<ChangeFilamentPayload>("ams_change_filament", ({ target, currentTemperature, targetTemperature }, { dialect }) =>
-    Result.map(checkTarget(target, dialect), () => ({ target: trayIndex(target), curr_temp: currentTemperature, tar_temp: targetTemperature }))),
+    Result.map(
+      Result.andThen(checkNozzle("current", currentTemperature), () => Result.andThen(checkNozzle("target", targetTemperature), () => checkTarget(target, dialect))),
+      () => ({ target: trayIndex(target), curr_temp: currentTemperature, tar_temp: targetTemperature })
+    )),
   SetBedTemperature: row<SetBedTemperaturePayload, Ack, "control">({
     access: "control",
     correlation: "sequence",
@@ -189,6 +192,7 @@ export interface ProjectFilePayload {
 
 export interface ChangeFilamentPayload {
   readonly target: FilamentTarget
+  /** Nozzle temperatures in whole degrees Celsius, from 0 to 350. */
   readonly currentTemperature: number
   readonly targetTemperature: number
 }
@@ -196,6 +200,18 @@ export interface ChangeFilamentPayload {
 export interface SetBedTemperaturePayload {
   readonly celsius: number
 }
+
+// JSON has no NaN or Infinity: either would be written as null. A plate number starts at 1.
+const checkPlate = (plate: number): Result.Result<void, string> =>
+  Number.isInteger(plate) && plate >= 1 ? Result.succeed(undefined) : Result.fail(`plate ${plate} is not a whole number from 1`)
+
+/** 350 °C is the hottest nozzle in the registry's range (H2D); inferred from the vendor's published specifications. */
+export const maxNozzleCelsius = 350
+
+const checkNozzle = (which: "current" | "target", celsius: number): Result.Result<void, string> =>
+  Number.isInteger(celsius) && celsius >= 0 && celsius <= maxNozzleCelsius
+    ? Result.succeed(undefined)
+    : Result.fail(`${which} nozzle temperature ${celsius} is not a whole number from 0 to ${maxNozzleCelsius}`)
 
 const checkTarget = (target: FilamentTarget, dialect: Dialect): Result.Result<void, string> => {
   if (!Schema.is(FilamentTarget)(target)) return Result.fail("the filament target is not an AMS slot or an external spool")
@@ -280,6 +296,11 @@ export interface Pending<T extends CommandTag = CommandTag> {
 /** What a reply is matched against: the request as written and the dialect it was written for. */
 type Sent = Pick<Pending, "encoded" | "context">
 
+// Correlation is best-effort when other clients are present. The printer publishes every reply on
+// device/<serial>/report to every LAN client (Bambu Studio, Bambu Handy, other sessions), and a late reply from an
+// earlier connection arrives on the same topic. A reply carries no client identity, so one that answers another
+// client's request with the same command and sequence id, or a project_file with the same task id, matches. Whoever
+// allocates sequence ids should make a repeat unlikely; nothing here can rule one out.
 const matchers = {
   sequence: ({ encoded }, report) => {
     const reply = report[encoded.category]
@@ -310,7 +331,8 @@ const matchers = {
 
 /**
  * Settles a pending command with a report, or returns undefined when the report is not its reply. A reply whose
- * `result` is present and not `success` (in any case) is a rejection.
+ * `result` is present and not `success` (in any case) is a rejection. The match is best-effort: a reply to another
+ * client's request with the same command and sequence id (or task id) also matches.
  */
 export const correlate = <T extends CommandTag>(pending: Pending<T>, report: Schema.JsonObject): Outcome.CommandOutcome<ReplyOfTag<T>> | undefined => {
   if (!matchers[protocol[pending.command._tag].correlation](pending, report)) return undefined

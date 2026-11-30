@@ -297,3 +297,21 @@ const startPrintFields = {
   amsMapping: [],
   options: { timelapse: false, bedLevelling: true, flowCalibration: false, vibrationCalibration: false, layerInspect: false }
 }
+
+test("review 8: a plate that is not a whole number from 1, or a filament temperature that is not a whole number from 0 to 350, is not encoded", () => {
+  const plate = (value: number) => encode(Command.ProjectFile({ ...startPrint(), plate: value }), context(dialects.P1S))
+
+  for (const value of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) assert.ok(Result.isFailure(plate(value)), `plate ${value}`)
+
+  assert.equal(print(encoded(plate(3))).param, "Metadata/plate_3.gcode")
+
+  const change = (currentTemperature: number, targetTemperature: number) =>
+    encode(Command.ChangeFilament({ target: AmsSlot.make({ ams: 0, slot: 1 }), currentTemperature, targetTemperature }), context(dialects.P1S))
+
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1, 351, 220.5]) {
+    assert.ok(Result.isFailure(change(bad, 220)), `curr_temp ${bad}`)
+    assert.ok(Result.isFailure(change(220, bad)), `tar_temp ${bad}`)
+  }
+
+  assert.deepEqual(print(encoded(change(0, 350))), { sequence_id: "7", command: "ams_change_filament", target: 1, curr_temp: 0, tar_temp: 350 })
+})
