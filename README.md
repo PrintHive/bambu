@@ -95,12 +95,19 @@ arrives. This package does not maintain a second identity table.
 
 ## Job lifecycle
 
-`Lifecycle.observe(previous, state, now)` steps the job lifecycle with a reduced
-report, and only when that report carried `gcode_state`. `Lifecycle.goOffline`
+`Lifecycle.observe(previous, state, report)` steps the job lifecycle with
+`state`, the reduction of `report`, and only when `report` itself carried
+`gcode_state`. A reading held over from an earlier report or epoch is never a
+new observation, even when its timestamp equals the current time. `Lifecycle.goOffline`
 marks lost observation, which is never evidence of a stop. Every event carries
 the task id reported with it:
 
-- `JobStarted`: an observed change from not printing to printing.
+- `JobStarted`: an observed change from not printing to printing, or to
+  another reported task. One start emits one `JobStarted`. If its report still
+  held the previous job's task id, the event carries that id, and the job's
+  own id, once reported, updates `lifecycle.taskId` without a second event.
+  `lifecycle.taskReported` says whether the current job's task id has been
+  reported yet.
 - `JobAdopted`: the first observation after being offline found a job printing.
   It is not a start.
 - `JobRecovered`: the first observation after being offline found a job paused.
