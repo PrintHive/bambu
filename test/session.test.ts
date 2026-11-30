@@ -1,6 +1,7 @@
 // PrinterSession against the in-process emulator, over real loopback TLS, with time on TestClock.
 import assert from "node:assert/strict"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Option, Predicate, Redacted, Ref, Scheduler, Schema, Stream } from "effect"
+import { connect } from "@printhive/mqtt"
 import { fromLink, open } from "../src/client/index.ts"
 import type { Link, PrinterSession, PublishHooks, StateChange } from "../src/client/index.ts"
 import { Fault, make } from "../src/emulator/index.ts"
@@ -80,6 +81,10 @@ const hooks = (log: Ref.Ref<ReadonlyArray<string>>, name: string, before: Effect
   beforePublish: Effect.andThen(before, Ref.update(log, (entries) => [...entries, `${name}:before`])),
   onPublished: Ref.update(log, (entries) => [...entries, `${name}:published`])
 })
+
+/** Another LAN client, such as Bambu Studio, on the same printer. */
+const mqttClient = (emulator: VirtualPrinter) =>
+  connect({ host: emulator.address.host, port: emulator.address.port, tls: clientTls, username: "bblp", password: accessCode, reconnect: false })
 
 const count = (emulator: VirtualPrinter, command: string) => Effect.map(emulator.requests, (all) => all.filter((request) => request.command === command).length)
 
@@ -398,7 +403,10 @@ test("rule 5: subscribe, wait 2 s, get_version, then pushall", () => scenario(Ef
   yield* advance("1 millis", "1 millis")
   yield* within(emulator.awaitRequest("pushall"))
   assert.deepEqual((yield* emulator.requests).map((request) => request.command), ["get_version", "pushall"])
-  assert.deepEqual((yield* emulator.requests).map((request) => request.body.sequence_id), ["0", "1"])
+  // Consecutive ids from the epoch's own base.
+  const [first, second] = (yield* emulator.requests).map((request) => Number(request.body.sequence_id))
+
+  assert.ok(first !== undefined && Number.isInteger(first) && second === first + 1)
 })))
 
 test("rule 5: a P1S repeats pushall every 5 minutes; an X1C pushes on its own", () => scenario(Effect.gen(function* () {
@@ -582,6 +590,7 @@ export const sessionTypeRules = (control: PrinterSession<"control">, observe: Pr
   return [control.send(Command.Pause()), observe.send(Command.PushAll())]
 }
 
+
 // Review fixes.
 
 /** A link whose subscription is granted when the test says so, and which never reports. */
@@ -652,4 +661,50 @@ test("review 2: awaitSilence fails with SessionClosed when the epoch ends while 
       assert.ok(Exit.isFailure(outcome) && Predicate.isTagged(Cause.squash(outcome.cause), "SessionClosed"), `budget ${budget}: ${String(outcome)}`)
     }))
   }
+})))
+
+test("review 3: a reply to another client's request with its own sequence id does not settle the session's command", () => scenario(Effect.gen(function* () {
+  const emulator = yield* printer({ report: { gcode_state: "RUNNING", task_id: "7" } })
+  const session = yield* ready(emulator, "control")
+  const studio = yield* mqttClient(emulator)
+
+  // The session's pause gets no reply. Another LAN client, counting from 0 as a fresh session used to, sends
+  // its own pause with sequence id 2 and is rejected; that reply is broadcast to every client.
+  yield* emulator.inject(Fault.DropReplies())
+
+  const pause = yield* Effect.forkScoped(session.send(Command.Pause()))
+
+  yield* within(emulator.awaitRequest("pause"))
+  // The emulator acted on it (and dropped the reply) before the faults change.
+  yield* until(Effect.map(emulator.world, (world) => world.gcode_state === "PAUSE"))
+  yield* emulator.clear
+  yield* emulator.inject(Fault.RejectNext({ command: "pause", reason: "busy" }))
+  yield* studio.publish(`device/${serial}/request`, JSON.stringify({ print: { sequence_id: "2", command: "pause" } }))
+  yield* within(emulator.awaitRequest("pause", 2))
+  yield* settle
+  assert.equal(yield* stillPending(pause), true)
+  yield* advance("10 seconds")
+
+  const outcome = yield* within(Fiber.join(pause))
+
+  assert.ok(Predicate.isTagged(outcome, "Ambiguous") && outcome.cause === "timeout")
+})))
+
+test("review 3: each epoch starts its sequence ids at its own random base, not at 0", () => scenario(Effect.gen(function* () {
+  const emulator = yield* printer()
+  const firsts: string[] = []
+
+  for (let epoch = 1; epoch <= 3; epoch++) {
+    yield* Effect.scoped(Effect.gen(function* () {
+      yield* ready(emulator, "observe")
+
+      const request = yield* within(emulator.awaitRequest("get_version", epoch))
+
+      firsts.push(String(request.body.sequence_id))
+    }))
+  }
+
+  assert.equal(new Set(firsts).size, 3, firsts.join(", "))
+
+  for (const first of firsts) assert.ok(Number(first) >= 100_000 && Number(first) < 2 ** 31, first)
 })))

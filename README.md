@@ -225,9 +225,12 @@ lifecycle over.
 - `EpochEnded` is final. A SUBACK, handshake timer or report that the session
   handles after the end changes nothing, so `close` and the scope's finalizer
   always return.
-- `EpochEnded` is final. A SUBACK, handshake timer or report that the session
-  handles after the end changes nothing, so `close` and the scope's finalizer
-  always return.
+- Each epoch draws a random first sequence id from 100000 to below 10^9 and
+  counts up from it. The printer broadcasts every reply to every LAN client, so
+  this makes a match with Bambu Studio's, Bambu Handy's, another session's or an
+  earlier epoch's reply unlikely. It does not rule one out: correlation stays
+  best-effort while other clients are connected. `firstSequence` pins the base
+  for replays; `replay` takes it from the tape's first request.
 
 `replay(tape, options)` runs a session against a tape's printer side with no
 sockets. Each request must match the tape's next request byte for byte, and the

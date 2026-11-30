@@ -1,4 +1,4 @@
-import { Cause, Clock, Data, Deferred, Duration, Effect, Exit, Option, Predicate, PubSub, Queue, Result, Schema, Stream, SubscriptionRef } from "effect"
+import { Cause, Clock, Data, Deferred, Duration, Effect, Exit, Option, Predicate, PubSub, Queue, Random, Result, Schema, Stream, SubscriptionRef } from "effect"
 import type { Scope } from "effect"
 import { accessOf, Command, correlate, encode, sequenceId } from "../protocol/commands.ts"
 import type { Access, EncodeContext, Encoded, Pending, ProjectFile, ReadOnlyCommand, ReplyOf } from "../protocol/commands.ts"
@@ -92,7 +92,20 @@ export interface SessionOptions<X extends Access> {
   readonly access: X
   /** Continue from an earlier epoch's state and lifecycle. The lifecycle starts offline either way. */
   readonly previous?: { readonly state: PrinterState; readonly lifecycle: Lifecycle.Lifecycle } | undefined
+  /**
+   * The first sequence id this epoch allocates, a whole number. Defaults to a random one from 100000 up, drawn per
+   * epoch, so a late reply from an earlier epoch or a reply to another LAN client's request is unlikely to match.
+   * Set it only to replay a recorded session.
+   */
+  readonly firstSequence?: number | undefined
 }
+
+/**
+ * Where a default epoch's sequence ids start: random, from 100000 (clear of `project_file`'s pinned 50000 and of
+ * the small counters other clients start from) to below 10^9, so the ids stay below 2^31 for any firmware that
+ * parses them as a 32-bit integer.
+ */
+export const sequenceBase = { min: 100_000, max: 1_000_000_000 } as const
 
 const noHooks: PublishHooks = { beforePublish: Effect.void, onPublished: Effect.void }
 
@@ -148,7 +161,9 @@ export const fromLink = <X extends Access>(link: Link, options: SessionOptions<X
 
     // Actor-owned. Only the actor fiber reads or writes these.
     let lifecycle = Lifecycle.goOffline(options.previous?.lifecycle ?? Lifecycle.initial)
-    let nextSequence = 0
+    // Every reply is broadcast to every LAN client, so correlation is best-effort (see correlate); a random base
+    // per epoch makes a match with another client's or an earlier epoch's reply unlikely, not impossible.
+    let nextSequence = options.firstSequence ?? (yield* Random.nextIntBetween(sequenceBase.min, sequenceBase.max, { halfOpen: true }))
     let nextId = 0
     let ready = false
     let ended: string | undefined
