@@ -28,7 +28,7 @@ const connectTo = <X extends Access>(emulator: VirtualPrinter, access: X, previo
     previous
   })
 
-/** Opens a session and runs its handshake: subscribe, wait 2 s, get_version, pushall. */
+/** Opens a session and runs its handshake: subscribe, wait 2 s, get_version, pushall, and the full report. */
 const ready = <X extends Access>(emulator: VirtualPrinter, access: X, previous?: { state: PrinterState; lifecycle: Lifecycle.Lifecycle }) =>
   Effect.gen(function* () {
     const pushalls = (yield* emulator.requests).filter((request) => request.command === "pushall").length
@@ -39,6 +39,8 @@ const ready = <X extends Access>(emulator: VirtualPrinter, access: X, previous?:
     yield* advance("2 seconds")
     yield* within(emulator.awaitRequest("pushall", pushalls + 1))
     yield* within(waitForStatus(session, "Ready"))
+    // The pushall's full report carries gcode_state; once it is reduced, its lifecycle event is behind us.
+    yield* until(Effect.map(session.lifecycle, (lifecycle) => lifecycle.online))
 
     return session
   })
